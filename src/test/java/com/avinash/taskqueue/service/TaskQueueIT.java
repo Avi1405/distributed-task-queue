@@ -18,6 +18,7 @@ import com.avinash.taskqueue.model.Task;
 import com.avinash.taskqueue.model.TaskStatus;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.github.dockerjava.api.model.ExposedPort;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
@@ -71,9 +72,14 @@ class TaskQueueIT {
                     .waitingFor(Wait.forListeningPort());
             container.start();
         }
-        RedisStandaloneConfiguration configuration = new RedisStandaloneConfiguration(
+        connectToRedis(
                 container == null ? "127.0.0.1" : container.getHost(),
                 container == null ? Integer.parseInt(port) : container.getMappedPort(6379));
+    }
+
+    private static void connectToRedis(String host, int port) {
+        if (connection != null) connection.destroy();
+        RedisStandaloneConfiguration configuration = new RedisStandaloneConfiguration(host, port);
         configuration.setDatabase(15);
         connection = new LettuceConnectionFactory(configuration);
         connection.afterPropertiesSet();
@@ -319,7 +325,11 @@ class TaskQueueIT {
         ClaimedTask claim = queue.claim("worker-a").orElseThrow();
 
         container.getDockerClient().restartContainerCmd(container.getContainerId()).exec();
-        connection.resetConnection();
+        var bindings = container.getCurrentContainerInfo().getNetworkSettings().getPorts()
+                .getBindings().get(ExposedPort.tcp(6379));
+        assertThat(bindings).isNotEmpty();
+        connectToRedis(container.getHost(), Integer.parseInt(bindings[0].getHostPortSpec()));
+        queue = newQueue(3, 0, 30, 100);
         await().atMost(Duration.ofSeconds(15)).ignoreExceptions().untilAsserted(() -> {
             assertThat(queue.find(task.id()).orElseThrow()).isEqualTo(claim.task());
             assertThat(indexSize("processing")).isEqualTo(1);
