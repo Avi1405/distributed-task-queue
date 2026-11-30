@@ -2,6 +2,7 @@ package com.avinash.taskqueue.model;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Instant;
+import java.util.List;
 
 public record Task(
         String id,
@@ -14,5 +15,9 @@ public record Task(
         Instant createdAt,
         Instant updatedAt,
         String workerId,
-        String lastError) {
+        String lastError,
+        Instant leaseExpiresAt,
+        List<DeadLetterEvent> deadLetterHistory) {
+    public record DeadLetterEvent(Instant at, int attempts, String reason) {
+    }
 }

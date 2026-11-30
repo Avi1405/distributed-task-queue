@@ -3,7 +3,7 @@ services:
     image: redis:7.4-alpine
     command: redis-server --appendonly yes
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -16,8 +16,9 @@ services:
     build: .
     environment:
       REDIS_HOST: redis
+      TASK_QUEUE_LEASE_DURATION: ${TASK_QUEUE_LEASE_DURATION:-30s}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       redis:
         condition: service_healthy

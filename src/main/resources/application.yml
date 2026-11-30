@@ -22,6 +22,13 @@ management:
 task-queue:
   max-attempts: ${TASK_QUEUE_MAX_ATTEMPTS:3}
   retry-base-delay: ${TASK_QUEUE_RETRY_BASE_DELAY:2s}
+  retry-max-delay: ${TASK_QUEUE_RETRY_MAX_DELAY:5m}
+  retry-jitter: ${TASK_QUEUE_RETRY_JITTER:0.2}
+  lease-duration: ${TASK_QUEUE_LEASE_DURATION:30s}
+  max-lease-duration: ${TASK_QUEUE_MAX_LEASE_DURATION:5m}
+  idempotency-retention: ${TASK_QUEUE_IDEMPOTENCY_RETENTION:24h}
+  recovery-batch-size: ${TASK_QUEUE_RECOVERY_BATCH_SIZE:100}
+  recovery-interval-ms: ${TASK_QUEUE_RECOVERY_INTERVAL_MS:1000}
 
 logging:
   level:

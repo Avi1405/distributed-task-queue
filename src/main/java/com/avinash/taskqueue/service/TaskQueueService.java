@@ -2,223 +2,210 @@ package com.avinash.taskqueue.service;
 
 import com.avinash.taskqueue.api.CreateTaskRequest;
 import com.avinash.taskqueue.config.TaskQueueProperties;
+import com.avinash.taskqueue.model.ClaimedTask;
+import com.avinash.taskqueue.model.DeadLetterPage;
 import com.avinash.taskqueue.model.Task;
 import com.avinash.taskqueue.model.TaskStatus;
-import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
-import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
+import jakarta.annotation.PostConstruct;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.DoubleSupplier;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 @Service
 public class TaskQueueService {
-    private static final String QUEUE_KEY = "task-queue:ready";
-    private static final String TASKS_KEY = "task-queue:tasks";
-    private static final String DEAD_LETTER_KEY = "task-queue:dead-letter";
-    private static final DefaultRedisScript<String> CLAIM_SCRIPT = new DefaultRedisScript<>(
-            """
-            local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1)
-            if #items == 0 then return nil end
-            redis.call('ZREM', KEYS[1], items[1])
-            return items[1]
-            """,
-            String.class);
-
-    private final StringRedisTemplate redis;
-    private final ObjectMapper objectMapper;
+    private static final long MAX_AVAILABLE_MILLIS = (1L << 53) - 1;
+    private final RedisTaskStore store;
     private final TaskQueueProperties properties;
-    private final Clock clock;
+    private final ObjectMapper mapper;
+    private final DoubleSupplier random;
     private final Counter enqueued;
     private final Counter completed;
     private final Counter failed;
+    private final Counter recovered;
 
-    public TaskQueueService(
-            StringRedisTemplate redis,
-            ObjectMapper objectMapper,
-            TaskQueueProperties properties,
-            MeterRegistry meterRegistry) {
-        this(redis, objectMapper, properties, meterRegistry, Clock.systemUTC());
+    @Autowired
+    TaskQueueService(RedisTaskStore store, TaskQueueProperties properties, ObjectMapper mapper,
+            MeterRegistry registry) {
+        this(store, properties, mapper, registry, () -> ThreadLocalRandom.current().nextDouble());
     }
 
-    TaskQueueService(
-            StringRedisTemplate redis,
-            ObjectMapper objectMapper,
-            TaskQueueProperties properties,
-            MeterRegistry meterRegistry,
-            Clock clock) {
-        this.redis = redis;
-        this.objectMapper = objectMapper;
+    TaskQueueService(RedisTaskStore store, TaskQueueProperties properties, ObjectMapper mapper,
+            MeterRegistry registry, DoubleSupplier random) {
+        this.store = store;
         this.properties = properties;
-        this.clock = clock;
-        this.enqueued = meterRegistry.counter("task.queue.enqueued");
-        this.completed = meterRegistry.counter("task.queue.completed");
-        this.failed = meterRegistry.counter("task.queue.failed");
-        meterRegistry.gauge("task.queue.depth", redis, template -> queueDepth().doubleValue());
+        this.mapper = mapper;
+        this.random = random;
+        enqueued = registry.counter("task.queue.enqueued");
+        completed = registry.counter("task.queue.completed");
+        failed = registry.counter("task.queue.failed");
+        recovered = registry.counter("task.queue.recovered");
+        registry.gauge("task.queue.depth", this, service -> service.stats().get("queued").doubleValue());
     }
 
-    public Task enqueue(CreateTaskRequest request) {
-        Instant now = clock.instant();
-        Instant availableAt = request.availableAt() == null ? now : request.availableAt();
-        Task task = new Task(
-                UUID.randomUUID().toString(),
-                request.type(),
-                request.payload(),
-                request.priority(),
-                TaskStatus.QUEUED,
-                0,
-                availableAt,
-                now,
-                now,
-                null,
-                null);
-        save(task);
-        redis.opsForZSet().add(QUEUE_KEY, task.id(), QueueScore.forTask(availableAt, task.priority()));
+    @PostConstruct
+    void importLegacyTasks() {
+        store.importLegacyTasks();
+    }
+
+    public Task enqueue(CreateTaskRequest request, String key) {
+        if (key != null && (key.isBlank() || key.getBytes(StandardCharsets.UTF_8).length > 256)) {
+            throw new IllegalArgumentException("Idempotency-Key must contain 1 to 256 bytes and cannot be blank");
+        }
+        Long availableAt = availableMillis(request);
+        RedisTaskStore.StoredTask task = new RedisTaskStore.StoredTask(UUID.randomUUID().toString(), request.type(),
+                request.payload().toString(), request.priority(), TaskStatus.QUEUED, 0,
+                availableAt, null, null, null, null, null, null);
+        List<String> result = store.enqueue(task, key == null ? null : digest(key),
+                key == null ? null : fingerprint(request, availableAt), properties.idempotencyRetention().toMillis());
+        if (result.get(0).equals("KEY_CONFLICT")) {
+            throw new TaskConflictException("Idempotency-Key already identifies a different task submission");
+        }
+        if (result.get(0).equals("EXISTING")) return store.readTask(result.get(1));
+        Task saved = transitionResult(task.id(), result);
         enqueued.increment();
+        return saved;
+    }
+
+    public Optional<ClaimedTask> claim(String workerId) {
+        String token = UUID.randomUUID().toString();
+        while (true) {
+            List<String> result = store.run("claim", workerId, token,
+                    Long.toString(properties.leaseDuration().toMillis()));
+            switch (result.get(0)) {
+                case "OK" -> { return Optional.of(new ClaimedTask(store.readTask(result.get(1)), token)); }
+                case "EMPTY" -> { return Optional.empty(); }
+                case "MORE" -> { }
+                default -> throw new IllegalStateException("Unexpected Redis claim result: " + result.get(0));
+            }
+        }
+    }
+
+    public Task complete(String id, String token) {
+        Task task = transitionResult(id, store.run("complete", id, token));
+        completed.increment();
         return task;
     }
 
-    public Optional<Task> claim(String workerId) {
-        while (true) {
-            String id = redis.execute(
-                    CLAIM_SCRIPT,
-                    List.of(QUEUE_KEY),
-                    Double.toString(QueueScore.availableThrough(clock.instant())));
-            if (id == null) {
-                return Optional.empty();
-            }
-
-            Optional<Task> current = find(id);
-            if (current.isEmpty()) {
-                continue;
-            }
-
-            Instant now = clock.instant();
-            Task task = current.get();
-            Task claimed = new Task(
-                    task.id(),
-                    task.type(),
-                    task.payload(),
-                    task.priority(),
-                    TaskStatus.PROCESSING,
-                    task.attempts() + 1,
-                    task.availableAt(),
-                    task.createdAt(),
-                    now,
-                    workerId,
-                    task.lastError());
-            save(claimed);
-            return Optional.of(claimed);
-        }
-    }
-
-    public Task complete(String id) {
-        Task current = getRequired(id);
-        requireStatus(current, TaskStatus.PROCESSING);
-        Task result = withState(current, TaskStatus.COMPLETED, null, null, clock.instant());
-        save(result);
-        completed.increment();
-        return result;
-    }
-
-    public Task fail(String id, String reason) {
-        Task current = getRequired(id);
-        requireStatus(current, TaskStatus.PROCESSING);
+    public Task fail(String id, String token, String reason) {
+        Task task = transitionResult(id, retryTransition("fail", id, token, reason));
         failed.increment();
+        return task;
+    }
 
-        if (current.attempts() >= properties.maxAttempts()) {
-            Task dead = withState(current, TaskStatus.DEAD_LETTER, null, reason, clock.instant());
-            save(dead);
-            redis.opsForSet().add(DEAD_LETTER_KEY, dead.id());
-            return dead;
+    public Task renew(String id, String token) {
+        return transitionResult(id, store.run("renew", id, token,
+                Long.toString(properties.leaseDuration().toMillis()),
+                Long.toString(properties.maxLeaseDuration().toMillis())));
+    }
+
+    @Scheduled(fixedDelayString = "${task-queue.recovery-interval-ms}")
+    void recoverExpired() {
+        for (String id : store.run("expired", Integer.toString(properties.recoveryBatchSize()))) {
+            String result = retryTransition("recover", id).get(0);
+            if (result.equals("OK")) recovered.increment();
+            else if (!result.equals("SKIPPED")) throw new IllegalStateException("Unexpected recovery result: " + result);
         }
-
-        Duration delay = properties.retryBaseDelay().multipliedBy(1L << (current.attempts() - 1));
-        Instant retryAt = clock.instant().plus(delay);
-        Task retry = new Task(
-                current.id(),
-                current.type(),
-                current.payload(),
-                current.priority(),
-                TaskStatus.QUEUED,
-                current.attempts(),
-                retryAt,
-                current.createdAt(),
-                clock.instant(),
-                null,
-                reason);
-        save(retry);
-        redis.opsForZSet().add(QUEUE_KEY, retry.id(), QueueScore.forTask(retryAt, retry.priority()));
-        return retry;
     }
 
     public Optional<Task> find(String id) {
-        Object value = redis.opsForHash().get(TASKS_KEY, id);
-        return value == null ? Optional.empty() : Optional.of(read(value.toString()));
+        return store.find(id);
     }
 
     public Map<String, Long> stats() {
-        return Map.of(
-                "queued", queueDepth(),
-                "deadLetter", Optional.ofNullable(redis.opsForSet().size(DEAD_LETTER_KEY)).orElse(0L));
+        List<String> result = store.run("stats");
+        return Map.of("queued", Long.parseLong(result.get(0)), "processing", Long.parseLong(result.get(1)),
+                "deadLetter", Long.parseLong(result.get(2)));
     }
 
-    private Long queueDepth() {
-        return Optional.ofNullable(redis.opsForZSet().size(QUEUE_KEY)).orElse(0L);
-    }
-
-    private Task getRequired(String id) {
-        return find(id).orElseThrow(() -> new TaskNotFoundException(id));
-    }
-
-    private void requireStatus(Task task, TaskStatus expected) {
-        if (task.status() != expected) {
-            throw new IllegalStateException(
-                    "Task %s is %s, expected %s".formatted(task.id(), task.status(), expected));
+    public DeadLetterPage deadLetters(int limit, String cursor) {
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("limit must be between 1 and 100");
+        if (cursor != null && !cursor.matches("[0-9]{19}:[0-9a-f-]{36}")) {
+            throw new IllegalArgumentException("Invalid dead-letter cursor");
         }
+        List<String> result = store.run("listDeadLetter", Integer.toString(limit), cursor == null ? "" : cursor);
+        return new DeadLetterPage(result.subList(1, result.size()).stream().map(store::readTask).toList(),
+                result.get(0).isEmpty() ? null : result.get(0));
     }
 
-    private Task withState(
-            Task task,
-            TaskStatus status,
-            String workerId,
-            String lastError,
-            Instant updatedAt) {
-        return new Task(
-                task.id(),
-                task.type(),
-                task.payload(),
-                task.priority(),
-                status,
-                task.attempts(),
-                task.availableAt(),
-                task.createdAt(),
-                updatedAt,
-                workerId,
-                lastError);
+    public Task replay(String id) {
+        return transitionResult(id, store.run("replay", id));
     }
 
-    private void save(Task task) {
+    private List<String> retryTransition(String operation, String... arguments) {
+        String[] input = Arrays.copyOf(arguments, arguments.length + 5);
+        input[arguments.length] = Integer.toString(properties.maxAttempts());
+        input[arguments.length + 1] = Long.toString(properties.retryBaseDelay().toMillis());
+        input[arguments.length + 2] = Long.toString(properties.retryMaxDelay().toMillis());
+        input[arguments.length + 3] = Double.toString(properties.retryJitter());
+        input[arguments.length + 4] = Double.toString(random.getAsDouble());
+        return store.run(operation, input);
+    }
+
+    private Task transitionResult(String id, List<String> result) {
+        return switch (result.get(0)) {
+            case "OK" -> store.readTask(result.get(1));
+            case "NOT_FOUND" -> throw new TaskNotFoundException(id);
+            case "CONFLICT" -> throw new TaskConflictException("Task " + id + " is not eligible for this transition");
+            default -> throw new IllegalStateException("Unexpected Redis queue result: " + result.get(0));
+        };
+    }
+
+    private Long availableMillis(CreateTaskRequest request) {
+        if (request.availableAt() == null) return null;
         try {
-            redis.opsForHash().put(TASKS_KEY, task.id(), objectMapper.writeValueAsString(task));
-        } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Unable to serialize task", exception);
+            long millis = request.availableAt().toEpochMilli();
+            if (millis >= -MAX_AVAILABLE_MILLIS && millis <= MAX_AVAILABLE_MILLIS) return millis;
+        } catch (ArithmeticException ignored) {
         }
+        throw new IllegalArgumentException("availableAt is outside the supported millisecond range");
     }
 
-    private Task read(String value) {
+    private String fingerprint(CreateTaskRequest request, Long availableAt) {
+        ArrayNode input = mapper.createArrayNode().add(request.type()).add(canonical(request.payload()))
+                .add(request.priority()).add(availableAt);
+        return digest(input.toString());
+    }
+
+    private JsonNode canonical(JsonNode value) {
+        if (value.isObject()) {
+            Map<String, JsonNode> fields = new TreeMap<>();
+            value.fields().forEachRemaining(field -> fields.put(field.getKey(), field.getValue()));
+            ObjectNode object = mapper.createObjectNode();
+            fields.forEach((name, child) -> object.set(name, canonical(child)));
+            return object;
+        }
+        if (value.isArray()) {
+            ArrayNode array = mapper.createArrayNode();
+            value.forEach(child -> array.add(canonical(child)));
+            return array;
+        }
+        return value;
+    }
+
+    private static String digest(String value) {
         try {
-            return objectMapper.readValue(value, Task.class);
-        } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Unable to deserialize task", exception);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
         }
     }
 }
